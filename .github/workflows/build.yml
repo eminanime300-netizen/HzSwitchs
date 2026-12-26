@@ -1,0 +1,165 @@
+name: APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: unzip HzSwitch.zip
+      - name: Design
+        run: |
+          cat > HzSwitch/app/src/main/java/com/example/hz/MainActivity.kt <<'EOF'
+          package com.example.hz
+
+          import android.app.Activity
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.*
+          import rikka.shizuku.Shizuku
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var big: TextView
+              private val cards = mutableMapOf<Int, TextView>()
+              private val dark = 0xFF1C1F2B.toInt()
+              private val violet = 0xFF6A5CFF.toInt()
+              private val blue = 0xFF00C2FF.toInt()
+              private val grey = 0xFF8B90A5.toInt()
+              private val keys = listOf(
+                  "system" to "peak_refresh_rate",
+                  "system" to "min_refresh_rate",
+                  "system" to "user_refresh_rate",
+                  "secure" to "user_refresh_rate",
+                  "secure" to "miui_refresh_rate"
+              )
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun shape(a: Int, b: Int) = GradientDrawable(
+                  GradientDrawable.Orientation.TL_BR, intArrayOf(a, b)
+              ).apply { cornerRadius = dp(20).toFloat() }
+
+              private fun label(value: String, size: Float, color: Int) = TextView(this).apply {
+                  text = value
+                  textSize = size
+                  setTextColor(color)
+                  gravity = Gravity.CENTER
+              }
+
+              private fun card(box: LinearLayout, title: String, action: () -> Unit): TextView {
+                  val v = label(title, 20f, Color.WHITE).apply {
+                      typeface = Typeface.DEFAULT_BOLD
+                      background = shape(dark, dark)
+                      setPadding(dp(16), dp(18), dp(16), dp(18))
+                      setOnClickListener { action() }
+                  }
+                  box.addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+                  return v
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(56), dp(24), dp(40))
+                  }
+                  box.addView(label("HZ SWITCH", 14f, grey))
+                  big = label("", 56f, Color.WHITE).apply {
+                      typeface = Typeface.DEFAULT_BOLD
+                      background = shape(violet, blue)
+                      setPadding(0, dp(28), 0, dp(28))
+                  }
+                  box.addView(big, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+                  status = label("", 13f, grey).apply { setPadding(0, dp(12), 0, dp(4)) }
+                  box.addView(status)
+                  for (hz in listOf(60, 120, 145, 165, 185)) cards[hz] = card(box, "$hz Гц") { apply(hz) }
+                  card(box, "Вернуть как было") { restore() }
+                  card(box, "Проверить частоту") { show("") }
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(0xFF0D0F16.toInt())
+                      addView(box)
+                  })
+                  show("")
+              }
+
+              private fun show(message: String) {
+                  val d = display ?: return
+                  val now = Math.round(d.refreshRate)
+                  val modes = d.supportedModes.map { Math.round(it.refreshRate) }.distinct().sorted()
+                  big.text = "$now Гц"
+                  status.text = "Режимы: ${modes.joinToString()}\n$message"
+                  for ((hz, v) in cards) {
+                      v.background = if (hz == now) shape(violet, blue) else shape(dark, dark)
+                  }
+              }
+
+              private fun ready(): Boolean {
+                  if (!Shizuku.pingBinder()) { show("Сначала запустите Shizuku"); return false }
+                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      Shizuku.requestPermission(1)
+                      show("Разрешите доступ и нажмите кнопку ещё раз")
+                      return false
+                  }
+                  return true
+              }
+
+              private fun sh(vararg cmd: String): String {
+                  val m = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess", Array<String>::class.java,
+                      Array<String>::class.java, String::class.java
+                  )
+                  m.isAccessible = true
+                  val p = m.invoke(null, cmd, null, null) as Process
+                  val out = p.inputStream.bufferedReader().readText().trim()
+                  val err = p.errorStream.bufferedReader().readText().trim()
+                  if (p.waitFor() != 0) throw RuntimeException(err)
+                  return out
+              }
+
+              private fun apply(hz: Int) = run("Запрошено $hz Гц") {
+                  val prefs = getSharedPreferences("old", MODE_PRIVATE)
+                  if (!prefs.getBoolean("saved", false)) {
+                      val e = prefs.edit()
+                      for ((table, key) in keys) e.putString("$table/$key", sh("settings", "get", table, key))
+                      e.putBoolean("saved", true).commit()
+                  }
+                  for ((table, key) in keys) sh("settings", "put", table, key, hz.toString())
+              }
+
+              private fun restore() = run("Настройки восстановлены") {
+                  val prefs = getSharedPreferences("old", MODE_PRIVATE)
+                  if (prefs.getBoolean("saved", false)) {
+                      for ((table, key) in keys) {
+                          val old = prefs.getString("$table/$key", "null")!!
+                          if (old == "null") sh("settings", "delete", table, key)
+                          else sh("settings", "put", table, key, old)
+                      }
+                      prefs.edit().clear().commit()
+                  }
+              }
+
+              private fun run(done: String, work: () -> Unit) {
+                  if (!ready()) return
+                  Thread {
+                      val message = try { work(); done } catch (e: Exception) { "Ошибка: ${e.message ?: e.cause?.message}" }
+                      status.postDelayed({ show(message) }, 1000)
+                  }.start()
+              }
+          }
+          EOF
+      - run: cd HzSwitch && gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HzSwitch-apk
+          path: HzSwitch/app/build/outputs/apk/debug/app-debug.apk
